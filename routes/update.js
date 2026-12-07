@@ -172,6 +172,18 @@ var download = function(req, res, next) {
 	var version = req.body.version;
 	log.info('Received request to download version ' + version);
 
+	// A package download on a shop connection can outlast any request. A
+	// client that sends wait:false gets an answer at once and follows the
+	// download with GET /update/download; asking again for the same version
+	// joins the download that is running, it does not start another.
+	if (req.body.wait === false) {
+		updater.prepareUpdate(version, function(err) {
+			if (err) { log.error('Update prep failed: ' + err.message); }
+			else { log.info('Update package downloaded.'); }
+		});
+		return res.json({ status: 'success', data: updater.downloadStatus() });
+	}
+
 	updater.prepareUpdate(version, function(err, result) {
 		if (err) {
 			log.error('Update prep failed: ' + err.message);
@@ -180,6 +192,10 @@ var download = function(req, res, next) {
 		log.info('Update package downloaded.');
 		return res.json({ status: 'success', data: result });
 	});
+};
+
+var downloadStatus = function(req, res, next) {
+	res.json({ status: 'success', data: updater.downloadStatus() });
 };
 
 module.exports = function(server) {
@@ -194,4 +210,5 @@ module.exports = function(server) {
   server.post('/update/apply', applyPreparedUpdates);
   server.post('/update/check', check);
   server.post('/update/download', download);
+  server.get('/update/download', downloadStatus);
 };

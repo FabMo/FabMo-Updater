@@ -255,9 +255,25 @@ Updater.prototype.getVersions = function(callback) {
         });
 }
 
+// Where the download asked for with prepareUpdate has got to
+Updater.prototype.downloadStatus = function() {
+	var d = this.download || { state: 'idle', version: null, message: null };
+	var p = fmp.downloadProgress();
+	return {
+		state: d.state,
+		version: d.version,
+		message: d.message,
+		received: d.state === 'downloading' ? p.received : null,
+		total: d.state === 'downloading' ? p.total : null
+	};
+}
+
 // Prepare an update for a specific version by downloading the matching package from the registry
+// this.download records how that is going -- { state: 'downloading' | 'ready' | 'error',
+// version, message } -- for a client that asked not to be kept waiting (see routes/update.js).
 Updater.prototype.prepareUpdate = function(version, callback) {
 	log.info('[prepareUpdate] Preparing update for version: ' + version);
+	this.download = { state: 'downloading', version: version, message: null };
 
 	var product = 'FabMo-Engine';
 	var OS = config.platform;
@@ -281,10 +297,12 @@ Updater.prototype.prepareUpdate = function(version, callback) {
 		.then(function(result) {
 			log.info('[prepareUpdate] Download complete. Storing in status.updates');
 			self.status.updates = [result];
+			self.download = { state: 'ready', version: version, message: null };
 			callback(null, result);
 		})
 		.catch(function(err) {
 			log.error('[prepareUpdate] Error during update preparation: ' + err.message);
+			self.download = { state: 'error', version: version, message: err.message };
 			callback(err);
 		});
 }

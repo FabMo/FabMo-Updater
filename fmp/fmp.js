@@ -29,6 +29,7 @@ var util = require('../util');
 //var request = require('request');
 
 const axios = require('axios')
+var downloader = require('./download');
 
 // TODO - this is platform specific
 var TEMP_DIRECTORY = '/tmp';
@@ -541,42 +542,17 @@ function downloadPackage(package) {
         return Q();
     }
 
-    const deferred = Q.defer();
     const filename = "/opt/fabmo/update.fmp"; // Magic path
 
     log.info('Starting download of ' + package.url);
-    const file = fs.createWriteStream(filename);
-
-    axios({
-        method: 'get',
-        url: package.url,
-        responseType: 'stream'
-    })
-    .then(response => {
-        if (response.status !== 200) {
-            deferred.reject(new Error(response.status + ' ' + response.statusText));
-            return;
-        }
-        
-        response.data.pipe(file);
-
-        file.on('finish', () => {
-            file.close(err => {
-                if (err) {
-                    deferred.reject(err);
-                } else {
-                    log.info('Download of ' + package.url + ' is complete.');
-                    package.local_filename = filename;
-                    deferred.resolve(package);
-                }
-            });
-        });
-    })
-    .catch(err => {
-        deferred.reject(err);
-    });
-
-    return deferred.promise;
+    // One download at a time, written to a .part file, checked against the
+    // registry's md5 and only then moved into place -- see download.js.
+    return Q(downloader.download(package.url, package.md5, filename, { log: log })
+        .then(function(result) {
+            log.info('Download of ' + package.url + (result.downloaded ? ' is complete.' : ' was not needed.'));
+            package.local_filename = filename;
+            return package;
+        }));
 }
 
 // Check the package source for an available update that is appropriate for the provided constraints
@@ -680,6 +656,7 @@ exports.installUnpackedPackage = installUnpackedPackage;
 exports.installPackageFromFile = installPackageFromFile;
 exports.checkForAvailablePackage = checkForAvailablePackage;
 exports.downloadPackage = downloadPackage;
+exports.downloadProgress = downloader.progress;
 exports.parseVersion = parseVersion;
 exports.compareVersions = compareVersions;
 exports.filterPackages = filterPackages;

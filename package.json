@@ -46,6 +46,7 @@
   },
   "scripts": {
     "setup": "NODE_OPTIONS='' npm install",
-    "debug": "node server.js --debug"
+    "debug": "node server.js --debug",
+    "test": "node --test test/"
   }
 }
