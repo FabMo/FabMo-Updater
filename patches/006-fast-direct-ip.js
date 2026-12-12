@@ -25,6 +25,15 @@
  *      The monitor is installed to /etc/fabmo and run via a systemd drop-in
  *      so it survives engine deploys that wipe /fabmo.
  *
+ *   3. A probe (dhcp-probe.py) sends a DHCPDISCOVER on eth0 before the
+ *      monitor enters direct mode and every 30 s while in it. If any other
+ *      DHCP server answers, the tool stops serving at once and asks
+ *      NetworkManager for a lease. This covers the power-cut case: tools that
+ *      came up before the office router used to decide "direct cable" and
+ *      keep handing out addresses until someone unplugged them.
+ *   4. On the direct cable a PC is given an address only: no gateway, no DNS
+ *      server, 2-minute lease (direct-mode.conf, edited in place).
+ *
  * NOT YET BENCH TESTED. See the test plan in the pull request; the gate is
  * a packet capture showing no DHCP offers from the tool on a real LAN.
  *
@@ -58,8 +67,55 @@ var MONITOR_DEST = '/etc/fabmo/network-monitor.sh';
 var SERVICE_DROPIN_DIR = '/etc/systemd/system/network-monitor.service.d';
 var SERVICE_DROPIN = path.join(SERVICE_DROPIN_DIR, 'fabmo-fast-direct-ip.conf');
 
+var PROBE_SRC = path.join(RESOURCE_DIR, 'dhcp-probe.py');
+var PROBE_DEST = '/etc/fabmo/dhcp-probe.py';
+
 // Sentinel in the installed monitor so check() can tell our version apart.
-var MONITOR_SENTINEL = 'lease-based, always-on';
+// Bump it when the monitor changes so tools pick up the new one.
+var MONITOR_SENTINEL = 'PROBE_SECONDS=30';
+
+// What a PC on a direct cable is given: an address and nothing else, on the
+// shortest lease dnsmasq allows.
+//   - No gateway and no DNS server: the PC keeps using its wifi for the
+//     internet instead of trying to send it through the tool.
+//   - 2 minutes: if the tool ever does hand an address to a PC on a real
+//     network, that PC recovers by itself, with no "ipconfig /flushdns".
+var DIRECT_MODE_CONF = '/etc/dnsmasq.d/direct-mode.conf';
+var DIRECT_BLOCK_MARK = '# FabMo patch 006: direct cable gets an address only (no gateway, no DNS), short lease';
+var DIRECT_BLOCK = [
+    DIRECT_BLOCK_MARK,
+    'dhcp-range=set:fabmo-direct,192.168.44.10,192.168.44.50,255.255.255.0,2m',
+    'dhcp-option=tag:fabmo-direct,3',
+    'dhcp-option=tag:fabmo-direct,6'
+].join('\n');
+
+// Return direct-mode.conf rewritten, or null if it is already right.
+// Edits in place and touches only the 192.168.44.x DHCP lines, so patches
+// 002, 004 and 005 (which look at other lines of this file) are unaffected.
+function rewriteDirectModeConf(content) {
+    if (content.indexOf(DIRECT_BLOCK) !== -1 &&
+        !/^dhcp-range=(?!set:fabmo-direct,).*192\.168\.44\./m.test(content) &&
+        !/^dhcp-option=(3|6|option:router|option:dns-server),192\.168\.44\.1\s*$/m.test(content)) {
+        return null;
+    }
+    var lines = content.split('\n').filter(function(line) {
+        if (line === DIRECT_BLOCK_MARK) { return false; }
+        if (/^dhcp-range=.*192\.168\.44\./.test(line)) { return false; }
+        if (/^dhcp-option=tag:fabmo-direct,/.test(line)) { return false; }
+        if (/^dhcp-option=(3|6|option:router|option:dns-server),192\.168\.44\.1\s*$/.test(line)) { return false; }
+        return true;
+    });
+    while (lines.length && lines[lines.length - 1].trim() === '') { lines.pop(); }
+    return lines.join('\n') + '\n\n' + DIRECT_BLOCK + '\n';
+}
+
+function directModeConfNeedsEdit() {
+    try {
+        return rewriteDirectModeConf(fs.readFileSync(DIRECT_MODE_CONF, 'utf8')) !== null;
+    } catch (e) {
+        return false; // no file: patch 002 creates it; nothing for us to edit yet
+    }
+}
 
 // The explicit "no DHCP on eth0" switch the monitor owns. Blocking form here.
 var ETH0_DHCP_CONF = '/etc/dnsmasq.d/fabmo-eth0-dhcp.conf';
@@ -93,6 +149,9 @@ function lanConnHas44() {
 function monitorInstalled() {
     try {
         if (fs.readFileSync(MONITOR_DEST, 'utf8').indexOf(MONITOR_SENTINEL) === -1) {
+            return false;
+        }
+        if (!fs.readFileSync(PROBE_SRC).equals(fs.readFileSync(PROBE_DEST))) {
             return false;
         }
         return fs.readFileSync(SERVICE_DROPIN, 'utf8').indexOf(MONITOR_DEST) !== -1;
@@ -134,6 +193,10 @@ function check() {
             log.info('  lease-based network-monitor not installed');
             return true;
         }
+        if (directModeConfNeedsEdit()) {
+            log.info('  direct-mode.conf still gives a gateway, DNS or a long lease on the direct cable');
+            return true;
+        }
         return false;
     } catch (err) {
         log.warn('  Error during check: ' + err.message);
@@ -155,10 +218,34 @@ function apply() {
         return Promise.reject(new Error('Patch 006: could not write ' + ETH0_DHCP_CONF + ': ' + e.message));
     }
 
+    // --- Part 0b: address only, short lease, on the direct cable ---
+    // The monitor restart below (or the next mode change) restarts dnsmasq,
+    // which is when this takes effect.
+    try {
+        var conf = fs.readFileSync(DIRECT_MODE_CONF, 'utf8');
+        var rewritten = rewriteDirectModeConf(conf);
+        if (rewritten !== null) {
+            fs.writeFileSync(DIRECT_MODE_CONF, rewritten, 'utf8');
+            log.info('  ✓ direct-mode.conf: no gateway or DNS on the direct cable, 2-minute lease');
+            try {
+                exec('systemctl restart dnsmasq', { stdio: 'pipe' });
+            } catch (e) {
+                log.warn('  dnsmasq did not restart after the direct-mode.conf edit: ' + e.message);
+            }
+        }
+    } catch (e) {
+        if (e.code !== 'ENOENT') {
+            log.error('  Failed to update direct-mode.conf: ' + e.message);
+            errors.push('direct-mode.conf: ' + e.message);
+        }
+    }
+
     // --- Part 1: install the lease-based monitor + service drop-in ---
     if (!monitorInstalled()) {
         try {
             fs.ensureDirSync(path.dirname(MONITOR_DEST));
+            fs.copySync(PROBE_SRC, PROBE_DEST);
+            fs.chmodSync(PROBE_DEST, 0o755);
             fs.copySync(MONITOR_SRC, MONITOR_DEST);
             fs.chmodSync(MONITOR_DEST, 0o755);
             log.info('  ✓ Installed lease-based monitor to ' + MONITOR_DEST);
@@ -226,6 +313,7 @@ function apply() {
 }
 
 module.exports = {
+    rewriteDirectModeConf: rewriteDirectModeConf,
     id: PATCH_ID,
     description: PATCH_DESCRIPTION,
     version: PATCH_VERSION,
