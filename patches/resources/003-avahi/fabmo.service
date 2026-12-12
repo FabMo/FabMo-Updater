@@ -1,10 +1,14 @@
-# FabMo mDNS Service Configuration
-# Advertises fabmo.local on the network for easy access
-# Allows users to access FabMo without knowing IP address
-# Especially useful for direct connections with static IP conflicts
-
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!--
+  FabMo mDNS service advertisement.
+  Lets a PC find the tool by browsing for _fabmo._tcp (or _http._tcp)
+  without knowing its IP address. The host name itself (name.local) comes
+  from avahi-daemon.conf.
+
+  The XML declaration must stay on the first line: avahi rejects the whole
+  file if anything, even a comment, comes before it.
+-->
 <service-group>
   <name replace-wildcards="yes">FabMo on %h</name>
   <service>
