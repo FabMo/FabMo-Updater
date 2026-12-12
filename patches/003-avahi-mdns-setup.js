@@ -29,7 +29,7 @@ var path = require('path');
 
 var PATCH_ID = '003-avahi-mdns-setup';
 var PATCH_DESCRIPTION = 'Setup Avahi mDNS with unique hostname based on machine ID';
-var PATCH_VERSION = '2026-08-18';
+var PATCH_VERSION = '2026-12-12';
 
 // Source directory for Avahi configuration files (bundled with the updater)
 var RESOURCE_DIR = path.join(__dirname, 'resources', '003-avahi');
@@ -59,6 +59,70 @@ function calculateFileHash(filePath) {
     } catch (err) {
         return null;
     }
+}
+
+/**
+ * Earlier versions of this patch copied avahi-daemon.conf and fabmo.service
+ * to a new ".backup-<timestamp>" file on every apply. Nothing ever read or
+ * removed them, and the patch re-applied often, so they piled up (hundreds on
+ * some tools). Remove them.
+ */
+function removeOldBackups() {
+    var removed = 0;
+    [AVAHI_CONF_DIR, AVAHI_SERVICES_DIR].forEach(function(dir) {
+        var names;
+        try {
+            names = fs.readdirSync(dir);
+        } catch (e) {
+            return;
+        }
+        names.forEach(function(name) {
+            if (/^(avahi-daemon\.conf|fabmo\.service)\.backup-\d+$/.test(name)) {
+                try {
+                    fs.unlinkSync(path.join(dir, name));
+                    removed++;
+                } catch (e) {
+                    log.debug('Could not remove ' + name + ': ' + e.message);
+                }
+            }
+        });
+    });
+    if (removed) {
+        log.info('Removed ' + removed + ' old Avahi backup file(s)');
+    }
+    return removed;
+}
+
+function hasOldBackups() {
+    return [AVAHI_CONF_DIR, AVAHI_SERVICES_DIR].some(function(dir) {
+        try {
+            return fs.readdirSync(dir).some(function(name) {
+                return /^(avahi-daemon\.conf|fabmo\.service)\.backup-\d+$/.test(name);
+            });
+        } catch (e) {
+            return false;
+        }
+    });
+}
+
+/**
+ * Is avahi-daemon running? The engine and the IP display both restart
+ * avahi-daemon during boot, at about the time this check runs, so a single
+ * "is-active" can land in the moment it is down. Give it a few seconds
+ * before deciding it is not running.
+ */
+function isAvahiRunning(waitSeconds) {
+    for (var i = 0; i <= waitSeconds; i++) {
+        try {
+            exec('systemctl is-active avahi-daemon', {stdio: 'pipe'});
+            return true;
+        } catch (e) {
+            if (i < waitSeconds) {
+                try { exec('sleep 1', {stdio: 'pipe'}); } catch (e2) { /* keep trying */ }
+            }
+        }
+    }
+    return false;
 }
 
 function isAvahiInstalled() {
@@ -259,15 +323,18 @@ function check() {
                     return resolve(true);
                 }
 
-                // Check service is running
-                try {
-                    exec('systemctl is-active avahi-daemon', {stdio: 'pipe'});
-                    log.info('Avahi mDNS is correct (' + expectedHostname + '.local) and service is running');
-                    return resolve(false);
-                } catch (e) {
-                    log.warn('avahi-daemon service is not running');
+                if (hasOldBackups()) {
+                    log.warn('Old Avahi backup files need removing');
                     return resolve(true);
                 }
+
+                // Check service is running
+                if (isAvahiRunning(10)) {
+                    log.info('Avahi mDNS is correct (' + expectedHostname + '.local) and service is running');
+                    return resolve(false);
+                }
+                log.warn('avahi-daemon service is not running');
+                return resolve(true);
             } catch (e) {
                 log.warn('Error checking avahi config: ' + e.message);
                 return resolve(true);
@@ -307,6 +374,10 @@ function apply() {
                     }
                 }
                 
+                // Both files written below are generated from this patch, so
+                // there is nothing in them to keep a copy of.
+                removeOldBackups();
+
                 // Step 3: Ensure target directories exist
                 try {
                     fs.ensureDirSync(AVAHI_CONF_DIR);
@@ -320,13 +391,6 @@ function apply() {
                 log.info('Generating dynamic avahi-daemon.conf with hostname: ' + hostname);
                 
                 try {
-                    // Backup existing file if present
-                    if (fs.existsSync(configPath)) {
-                        var backupPath = configPath + '.backup-' + Date.now();
-                        log.info('Backing up existing avahi-daemon.conf to ' + backupPath);
-                        fs.copyFileSync(configPath, backupPath);
-                    }
-                    
                     // Write new config
                     var configContent = generateAvahiConfig(hostname);
                     fs.writeFileSync(configPath, configContent, 'utf8');
@@ -343,13 +407,6 @@ function apply() {
                     
                     if (!fs.existsSync(serviceConfig.source)) {
                         return reject(new Error('Source file not found: ' + serviceConfig.source));
-                    }
-                    
-                    // Backup existing file if present
-                    if (fs.existsSync(serviceConfig.target)) {
-                        var backupPath = serviceConfig.target + '.backup-' + Date.now();
-                        log.info('Backing up existing fabmo.service to ' + backupPath);
-                        fs.copyFileSync(serviceConfig.target, backupPath);
                     }
                     
                     // Copy new file
